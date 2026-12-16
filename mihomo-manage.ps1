@@ -741,11 +741,9 @@ function Install-Mihomo {
         Save-State
         Add-InstallLog '文件写入完成，进入 ACL 与服务注册。'
 
-        # 隐藏属性与 ACL
+        # 隐藏属性（ACL 在服务启动成功后应用，避免影响服务注册）
         try { & attrib.exe +H +S $script:TargetDir | Out-Null } catch { }
         try { & attrib.exe +H +S (Join-Path $script:TargetDir '*') /S /D | Out-Null } catch { }
-        Restrict-DirAcl $script:TargetDir
-        Add-InstallLog '隐藏属性与 ACL 处理完成。'
 
         # 注册服务
         Write-Step '注册 Windows 服务'
@@ -784,9 +782,15 @@ function Install-Mihomo {
         }
         if (-not $started) {
             Write-Warn '服务未能在 15 秒内稳定运行，请通过选项 2 检查。'
+            Add-InstallLog '服务未能在 15 秒内稳定运行。'
             return $false
         }
         Write-OK '服务已启动，状态：Running。'
+        Add-InstallLog '服务启动成功。'
+
+        # 服务稳定运行后再收紧目录 ACL，避免权限处理影响 NSSM 注册/启动
+        Restrict-DirAcl $script:TargetDir
+        Add-InstallLog '目录 ACL 已收紧。'
 
         Write-Host ''
         Write-Host '================================================' -ForegroundColor Green
