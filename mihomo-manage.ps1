@@ -197,7 +197,24 @@ function Restrict-DirAcl {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
     try {
-        & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /C /Q | Out-Null
+        # 先仅对根目录移除继承并授予 SYSTEM / Administrators（带继承标志给子项使用）
+        & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /C /Q | Out-Null
+        # 再将所有子项重置为继承父目录权限；不能对文件直接使用 (OI)(CI) 的 /grant:r，
+        # 否则旧版 icacls /T 会把文件 DACL 清空，导致之后连管理员也无法访问。
+        $children = Join-Path $Path '*'
+        & icacls.exe $children /reset /T /C /Q | Out-Null
+    } catch { }
+}
+
+function Repair-DirectoryAcl {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        # 修复历史版本遗留的空 DACL：先接管所有权，再为目录授予 SYSTEM/Administrators，最后让子项继承
+        & takeown.exe /F $Path /A /R /D Y | Out-Null
+        & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /C /Q | Out-Null
+        $children = Join-Path $Path '*'
+        & icacls.exe $children /reset /T /C /Q | Out-Null
     } catch { }
 }
 
@@ -657,6 +674,12 @@ function Install-Mihomo {
         }
         Write-OK '残留服务已清理。'
         Add-InstallLog '残留服务已清理。'
+    }
+
+    # 修复旧版本错误 ACL（文件 DACL 被清空）导致无法覆盖文件的问题
+    if (Test-Path -LiteralPath $script:TargetDir) {
+        Add-InstallLog ('检测到已有安装目录，先修复目录权限：' + $script:TargetDir)
+        Repair-DirectoryAcl $script:TargetDir
     }
 
     $settings = New-SettingsDefaults
