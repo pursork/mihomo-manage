@@ -45,6 +45,7 @@ $TaskName = 'MihomoManageAutoUpdate'
 $script:PreferProxy = $false
 $script:AutoMode = $false
 $script:LastValidationError = ''
+$script:LoadedController = ''
 $script:ServiceName = 'System-Secure'
 $script:TargetDir = 'C:\mihomo'
 
@@ -265,6 +266,8 @@ function New-SettingsDefaults {
         secret                    = ''
         auth                      = ''
         external_ui_name          = 'Default'
+        external_controller       = '127.0.0.1:9090'
+        external_ui               = 'ui'
         subscription_url          = ''
         mixed_port                = ''
         allow_lan                 = ''
@@ -298,6 +301,7 @@ function Read-UserSettings {
             }
         } catch { }
     }
+    $script:LoadedController = [string]$settings['external_controller']
     return $settings
 }
 
@@ -338,6 +342,14 @@ function New-ControlBlock {
     if ([string]::IsNullOrWhiteSpace($ui)) { $ui = 'Default' }
     $lines.Add('external-ui-name: "' + (ConvertTo-YamlEscaped $ui) + '"')
     $lines.Add('external-ui-url: "https://codeload.github.com/MetaCubeX/metacubexd/zip/refs/heads/gh-pages"')
+    $controller = [string]$Settings['external_controller']
+    if (-not [string]::IsNullOrWhiteSpace($controller)) {
+        $lines.Add('external-controller: "' + (ConvertTo-YamlEscaped $controller.Trim()) + '"')
+    }
+    $externalUi = [string]$Settings['external_ui']
+    if (-not [string]::IsNullOrWhiteSpace($externalUi)) {
+        $lines.Add('external-ui: "' + (ConvertTo-YamlEscaped $externalUi.Trim()) + '"')
+    }
     if (-not [string]::IsNullOrWhiteSpace([string]$Settings['mixed_port'])) {
         $lines.Add('mixed-port: ' + [string]$Settings['mixed_port'])
     }
@@ -443,6 +455,104 @@ function Get-NormalizedBool {
     }
 }
 
+function Normalize-ExternalController {
+    param([string]$Value)
+    $v = ([string]$Value).Trim()
+    $lower = $v.ToLowerInvariant()
+    if ($v -eq '' -or $v -eq '-' -or @('off', 'none', 'disabled', 'false', '关闭') -contains $lower) { return '' }
+    if ($v -match '^\d+$') { $v = '127.0.0.1:' + $v }
+    elseif ($v -match '^:(\d+)$') { $v = '0.0.0.0:' + $Matches[1] }
+    $hostPart = ''
+    $portStr = ''
+    if ($v -match '^\[([0-9A-Fa-f:]+)\]:(\d+)$') {
+        $hostPart = '[' + $Matches[1] + ']'
+        $portStr = $Matches[2]
+    } elseif ($v -match '^([A-Za-z0-9._-]+):(\d+)$') {
+        $hostPart = $Matches[1]
+        $portStr = $Matches[2]
+    } else {
+        Write-Fail ('external-controller 格式无效：' + $v + '（示例：127.0.0.1:9090 或仅端口 9090）')
+        return $null
+    }
+    $num = 0
+    if (-not [int]::TryParse($portStr, [ref]$num) -or $num -lt 1 -or $num -gt 65535) {
+        Write-Fail 'external-controller 端口必须是 1-65535 的整数。'
+        return $null
+    }
+    return ($hostPart + ':' + $num)
+}
+
+function Get-CurrentMihomoPids {
+    $ids = New-Object System.Collections.Generic.List[int]
+    try {
+        $filter = "Name='" + $script:ServiceName.Replace("'", "''") + "'"
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter $filter -ErrorAction Stop
+        if ($svc -and $svc.ProcessId -gt 0) {
+            $children = Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId=' + [int]$svc.ProcessId) -ErrorAction SilentlyContinue
+            foreach ($c in @($children)) {
+                if ($c -and $c.Name -like 'mihomo*') { $ids.Add([int]$c.ProcessId) }
+            }
+        }
+    } catch { }
+    if ($ids.Count -eq 0) {
+        try {
+            $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='mihomo-windows-amd64.exe'" -ErrorAction SilentlyContinue
+            foreach ($pr in @($procs)) {
+                if ($pr -and $pr.ExecutablePath) {
+                    try {
+                        if ([IO.Path]::GetFullPath($pr.ExecutablePath) -ieq [IO.Path]::GetFullPath($script:MihomoExe)) {
+                            $ids.Add([int]$pr.ProcessId)
+                        }
+                    } catch { }
+                }
+            }
+        } catch { }
+    }
+    return @($ids)
+}
+
+function Test-ControllerPortAvailable {
+    param([int]$Port, [string]$PreviousController = '')
+    $listeners = @()
+    $checked = $false
+    try {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
+        $checked = $true
+    } catch { $checked = $false }
+    if (-not $checked) {
+        try {
+            $lines = & netstat.exe -ano -p tcp 2>$null
+            foreach ($line in @($lines)) {
+                if ([string]$line -match '^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') {
+                    if ([int]$Matches[1] -eq $Port) {
+                        $listeners += [pscustomobject]@{ OwningProcess = [int]$Matches[2] }
+                    }
+                }
+            }
+        } catch { }
+    }
+    if ($listeners.Count -eq 0) { return $true }
+    $allowed = @(Get-CurrentMihomoPids)
+    $prevPort = 0
+    if ($PreviousController -match ':(\d+)$') { [void][int]::TryParse($Matches[1], [ref]$prevPort) }
+    foreach ($l in $listeners) {
+        $lpid = [int]$l.OwningProcess
+        # 仅允许当前 mihomo 服务占用其原先已配置的 external-controller 端口（用于更新其他配置时校验通过）
+        if (($allowed -contains $lpid) -and ($prevPort -eq $Port)) { continue }
+        if ($allowed -notcontains $lpid -or $prevPort -ne $Port) {
+            $pname = ''
+            try { $p = Get-Process -Id $lpid -ErrorAction Stop; $pname = $p.ProcessName } catch { }
+            if ($pname) {
+                Write-Fail ('Web 管理端口 ' + $Port + ' 已被占用（PID=' + $lpid + '，进程=' + $pname + '），请更换端口后重试。')
+            } else {
+                Write-Fail ('Web 管理端口 ' + $Port + ' 已被占用（PID=' + $lpid + '），请更换端口后重试。')
+            }
+            return $false
+        }
+    }
+    return $true
+}
+
 function Test-SettingsValues {
     param([System.Collections.IDictionary]$Settings)
     if ([string]::IsNullOrWhiteSpace([string]$Settings['external_ui_name'])) { $Settings['external_ui_name'] = 'Default' }
@@ -467,6 +577,28 @@ function Test-SettingsValues {
     $norm = Get-NormalizedBool ([string]$Settings['tun_enable']) $false
     if ($null -eq $norm) { Write-Fail 'tun_enable 只能是 true 或 false。'; return $false }
     $Settings['tun_enable'] = $norm
+    $controller = Normalize-ExternalController ([string]$Settings['external_controller'])
+    if ($null -eq $controller) { return $false }
+    $Settings['external_controller'] = $controller
+    $extUi = ([string]$Settings['external_ui']).Trim()
+    if ($extUi -eq '-') { $extUi = '' }
+    $extUi = $extUi.Replace('\', '/')
+    if ($extUi) {
+        $segments = @($extUi -split '/')
+        if ($extUi.StartsWith('/') -or $extUi -match '^[A-Za-z]:' -or
+            $extUi -notmatch '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' -or
+            $segments -contains '..' -or $segments -contains '.') {
+            Write-Fail 'external-ui 必须是相对 conf 目录的安全子路径，例如 ui。'
+            return $false
+        }
+    }
+    $Settings['external_ui'] = $extUi
+    if ($controller) {
+        $portPart = $controller.Substring($controller.LastIndexOf(':') + 1)
+        $ctrlPort = 0
+        if (-not [int]::TryParse($portPart, [ref]$ctrlPort)) { Write-Fail 'external-controller 端口无效。'; return $false }
+        if (-not (Test-ControllerPortAvailable -Port $ctrlPort -PreviousController $script:LoadedController)) { return $false }
+    }
     if ([string]::IsNullOrWhiteSpace([string]$Settings['tun_stack'])) { $Settings['tun_stack'] = 'mixed' }
     if (@('mixed', 'system', 'gvisor') -notcontains ([string]$Settings['tun_stack'])) {
         Write-Fail 'tun stack 只能是 mixed、system 或 gvisor。'
@@ -697,6 +829,10 @@ function Install-Mihomo {
     $uiInput = (Read-Host '  Web UI 目录名称，留空默认 "Default"').Trim()
     if ([string]::IsNullOrWhiteSpace($uiInput)) { $uiInput = 'Default' }
     $settings['external_ui_name'] = $uiInput
+    $ctrlInput = (Read-Host '  Web 管理监听 external-controller（回车默认 127.0.0.1:9090，输入 off 关闭）').Trim()
+    if ($ctrlInput -eq '') { $settings['external_controller'] = '127.0.0.1:9090' } else { $settings['external_controller'] = $ctrlInput }
+    $extUiInput = (Read-Host '  Web UI 目录 external-ui（回车默认 ui）').Trim()
+    if ($extUiInput -eq '') { $settings['external_ui'] = 'ui' } else { $settings['external_ui'] = $extUiInput }
 
     $extAns = (Read-Host '  是否自定义扩展配置（端口/TUN/DNS）？[y/N]').Trim()
     if ($extAns -match '^[yY]') {
@@ -900,6 +1036,10 @@ function Invoke-TransactionalUpdate {
         Write-Fail ('未找到内核 ' + $script:MihomoExe + '，请先通过选项 1 安装/修复。')
         return $false
     }
+    if (-not (Test-SettingsValues $NewSettings)) {
+        Write-Fail '配置变量校验失败，现有配置未改动。'
+        return $false
+    }
     $tmp = Join-Path $env:TEMP ('mihomo-update-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
@@ -1027,6 +1167,10 @@ function Update-Variables {
     $uiCur = [string]$settings['external_ui_name']
     if ([string]::IsNullOrWhiteSpace($uiCur)) { $uiCur = 'Default' }
     $settings['external_ui_name'] = Read-KeepValue 'Web UI 目录名称 (external-ui-name)' $uiCur
+    $settings['external_controller'] = Read-KeepValue 'Web 管理监听 external-controller（如 127.0.0.1:9090 或仅端口，输入 - 关闭）' ([string]$settings['external_controller']) -AllowClear
+    $extUiCur = [string]$settings['external_ui']
+    if ([string]::IsNullOrWhiteSpace($extUiCur)) { $extUiCur = 'ui' }
+    $settings['external_ui'] = Read-KeepValue 'Web UI 目录 external-ui（默认 ui，输入 - 留空）' $extUiCur -AllowClear
     if (-not (Test-SettingsValues $settings)) { return }
 
     $extAns = (Read-Host '  是否修改扩展配置（端口/TUN/DNS）？[y/N]').Trim()
@@ -1238,6 +1382,15 @@ function Show-Status {
     if ($startLine) { Write-Host ('  启动类型 : ' + $startLine.Trim()) }
     Write-Host ('  安装目录 : ' + $script:TargetDir)
     Write-Host ('  配置文件 : ' + $script:ConfigFile)
+    $settings = Read-UserSettings
+    $controller = [string]$settings['external_controller']
+    if (-not [string]::IsNullOrWhiteSpace($controller)) {
+        $secretShow = [string]$settings['secret']
+        if ([string]::IsNullOrWhiteSpace($secretShow)) { $secretShow = '未设置' }
+        Write-Info ('Web UI: http://' + $controller + '/ui/ （密钥：' + $secretShow + '）')
+    } else {
+        Write-Info 'Web UI: 未启用（external-controller 为空）'
+    }
     Write-Host ''
     try {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

@@ -19,6 +19,7 @@ MIHOMO_VERSION="${MIHOMO_VERSION:-v1.19.35}"
 GH_PROXY="${MIHOMO_GH_PROXY-https://gh-proxy.com/}"
 PROXY_ACTIVE=0
 AUTO_MODE=0
+SAVED_EXTERNAL_CONTROLLER=""
 TMP_DIR=""
 LAST_BACKUP_DIR=""
 VALIDATION_ERROR=""
@@ -139,6 +140,8 @@ set_default_settings() {
     secret=""
     auth=""
     external_ui_name="Default"
+    external_controller="127.0.0.1:9090"
+    external_ui="ui"
     subscription_url=""
     mixed_port=""
     allow_lan=""
@@ -158,6 +161,7 @@ set_default_settings() {
 
 load_settings() {
     set_default_settings
+    SAVED_EXTERNAL_CONTROLLER="$external_controller"
     [[ -f "$SETTINGS_FILE" ]] || return 0
     local dump
     dump="$(python3 - "$SETTINGS_FILE" <<'PY'
@@ -165,6 +169,7 @@ import json, shlex, sys
 
 defaults = {
     "secret": "", "auth": "", "external_ui_name": "Default", "subscription_url": "",
+    "external_controller": "127.0.0.1:9090", "external_ui": "ui",
     "mixed_port": "", "allow_lan": "", "ipv6": "",
     "tun_enable": "true", "tun_stack": "mixed", "tun_device": "utun10123",
     "tun_auto_route": "true", "tun_auto_detect_interface": "true",
@@ -193,6 +198,7 @@ for k, default in defaults.items():
 PY
 )" || { warn "读取 user-settings.json 失败，使用默认值。"; return 0; }
     eval "$dump"
+    SAVED_EXTERNAL_CONTROLLER="${external_controller:-}"
 }
 
 save_settings() {
@@ -201,6 +207,8 @@ save_settings() {
         "secret=$secret" \
         "auth=$auth" \
         "external_ui_name=$external_ui_name" \
+        "external_controller=$external_controller" \
+        "external_ui=$external_ui" \
         "subscription_url=$subscription_url" \
         "mixed_port=$mixed_port" \
         "allow_lan=$allow_lan" \
@@ -286,6 +294,12 @@ build_control_block() {
     fi
     printf 'external-ui-name: "%s"\n' "$(yaml_escape "$ui")"
     printf 'external-ui-url: "https://codeload.github.com/MetaCubeX/metacubexd/zip/refs/heads/gh-pages"\n'
+    if [[ -n "$external_controller" ]]; then
+        printf 'external-controller: "%s"\n' "$(yaml_escape "$external_controller")"
+    fi
+    if [[ -n "$external_ui" ]]; then
+        printf 'external-ui: "%s"\n' "$(yaml_escape "$external_ui")"
+    fi
     [[ -n "$mixed_port" ]] && printf 'mixed-port: %s\n' "$mixed_port"
     [[ -n "$allow_lan" ]] && printf 'allow-lan: %s\n' "$allow_lan"
     [[ -n "$ipv6" ]] && printf 'ipv6: %s\n' "$ipv6"
@@ -474,6 +488,107 @@ normalize_bool() {
     esac
 }
 
+normalize_external_controller() {
+    local input trimmed lower host port
+    input="${1:-}"
+    trimmed="$(trim "$input")"
+    lower="${trimmed,,}"
+    if [[ -z "$trimmed" || "$trimmed" == "-" || "$lower" == "off" || "$lower" == "none" || "$lower" == "disabled" || "$lower" == "false" || "$trimmed" == "关闭" ]]; then
+        NORMALIZED_CONTROLLER=""
+        NORMALIZED_CONTROLLER_PORT=""
+        return 0
+    fi
+    if [[ "$trimmed" =~ ^[0-9]+$ ]]; then
+        trimmed="127.0.0.1:$trimmed"
+    elif [[ "$trimmed" =~ ^:([0-9]+)$ ]]; then
+        trimmed="0.0.0.0:${BASH_REMATCH[1]}"
+    fi
+    if [[ "$trimmed" =~ ^\[([0-9A-Fa-f:]+)\]:([0-9]+)$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$trimmed" =~ ^([A-Za-z0-9._-]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        fail "external-controller 格式无效：$trimmed（示例：127.0.0.1:9090 或仅端口 9090）"
+        return 1
+    fi
+    port=$((10#$port))
+    if (( port < 1 || port > 65535 )); then
+        fail "external-controller 端口必须是 1-65535 的整数。"
+        return 1
+    fi
+    NORMALIZED_CONTROLLER="${host}:${port}"
+    NORMALIZED_CONTROLLER_PORT="$port"
+    return 0
+}
+
+current_mihomo_pid() {
+    local p=""
+    if command -v systemctl >/dev/null 2>&1; then
+        p="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [[ "$p" =~ ^[0-9]+$ ]] && (( p > 0 )); then
+        printf '%s' "$p"
+    fi
+}
+
+port_listener_pid() {
+    local port="$1" line
+    if command -v ss >/dev/null 2>&1; then
+        line="$(ss -H -ltnp "sport = :$port" 2>/dev/null | head -n 1 || true)"
+        if [[ -z "$line" ]]; then
+            return 0
+        fi
+        if [[ "$line" =~ pid=([0-9]+) ]]; then
+            printf '%s' "${BASH_REMATCH[1]}"
+        else
+            printf 'unknown'
+        fi
+        return 0
+    fi
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$port" <<'PY' 2>/dev/null || true
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(('127.0.0.1', port))
+except OSError:
+    print('unknown')
+finally:
+    s.close()
+PY
+    fi
+}
+
+check_controller_port_available() {
+    local port="$1" owner cur pname="" saved_port=""
+    owner="$(port_listener_pid "$port")"
+    [[ -z "$owner" ]] && return 0
+    cur="$(current_mihomo_pid)"
+    if [[ -n "${SAVED_EXTERNAL_CONTROLLER:-}" && "$SAVED_EXTERNAL_CONTROLLER" =~ :([0-9]+)$ ]]; then
+        saved_port="${BASH_REMATCH[1]}"
+    fi
+    # 仅允许“当前正运行的本服务此前已配置的 external-controller 端口”
+    if [[ "$owner" != "unknown" && -n "$cur" && "$owner" == "$cur" && "$port" == "$saved_port" ]]; then
+        return 0
+    fi
+    if [[ "$owner" =~ ^[0-9]+$ ]]; then
+        pname="$(cat "/proc/$owner/comm" 2>/dev/null || true)"
+    fi
+    if [[ "$owner" == "unknown" ]]; then
+        fail "Web 管理端口 ${port} 已被占用，请更换端口后重试。"
+    else
+        fail "Web 管理端口 ${port} 已被进程占用（PID=${owner}${pname:+，进程=${pname}}），请更换端口后重试。"
+    fi
+    return 1
+}
+
 validate_settings_values() {
     if [[ -z "$external_ui_name" ]]; then
         external_ui_name="Default"
@@ -489,6 +604,24 @@ validate_settings_values() {
         fi
     fi
     local key val norm
+    if ! normalize_external_controller "$external_controller"; then
+        return 1
+    fi
+    external_controller="$NORMALIZED_CONTROLLER"
+    if [[ -n "$external_ui" && "$external_ui" != "-" ]]; then
+        external_ui="${external_ui//\\//}"
+        if [[ "$external_ui" == /* || "$external_ui" =~ ^[A-Za-z]: ]] || \
+           [[ ! "$external_ui" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || \
+           [[ "$external_ui" == *"/../"* || "$external_ui" == ".." || "$external_ui" == ../* || "$external_ui" == */.. ]]; then
+            fail "external-ui 必须是相对 conf 目录的安全子路径，例如 ui。"
+            return 1
+        fi
+    else
+        external_ui=""
+    fi
+    if [[ -n "$external_controller" ]]; then
+        check_controller_port_available "$NORMALIZED_CONTROLLER_PORT" || return 1
+    fi
     # 可选布尔项（留空表示沿用订阅）
     for key in allow_lan ipv6 dns_enable; do
         val="${!key}"
@@ -659,6 +792,18 @@ do_install() {
     read -r -p "  Web UI 目录名称，留空默认 \"Default\"：" input_ui
     input_ui="$(trim "$input_ui")"
     external_ui_name="${input_ui:-Default}"
+    read -r -p "  Web 管理监听 external-controller（回车默认 127.0.0.1:9090，输入 off 关闭）：" input_ctrl
+    input_ctrl="$(trim "$input_ctrl")"
+    if [[ -z "$input_ctrl" ]]; then
+        external_controller="127.0.0.1:9090"
+    elif [[ "$input_ctrl" == "-" ]]; then
+        external_controller=""
+    else
+        external_controller="$input_ctrl"
+    fi
+    read -r -p "  Web UI 目录 external-ui（回车默认 ui）：" input_extui
+    input_extui="$(trim "$input_extui")"
+    external_ui="${input_extui:-ui}"
     validate_settings_values || return 1
 
     local custom_ext
@@ -788,6 +933,12 @@ do_status() {
     echo ""
     info "安装目录：$TARGET_DIR"
     info "配置文件：$CONFIG_FILE"
+    load_settings
+    if [[ -n "$external_controller" ]]; then
+        info "Web UI: http://${external_controller}/ui/ （密钥：${secret:-未设置}）"
+    else
+        info "Web UI: 未启用（external-controller 为空）"
+    fi
     if systemctl list-timers "$TIMER_UNIT_NAME" --no-pager 2>/dev/null | grep -q "$TIMER_UNIT_NAME"; then
         info "订阅自动更新：已启用"
     else
@@ -860,6 +1011,10 @@ update_subscription_core() {
     local new_url="$1"
     if [[ ! -x "$MIHOMO_BIN" ]]; then
         fail "未找到内核 $MIHOMO_BIN，请先通过选项 1 安装/修复。"
+        return 1
+    fi
+    if ! validate_settings_values; then
+        fail "配置变量校验失败（可能是新 Web 管理端口被占用），请先通过选项 5 修正。"
         return 1
     fi
     local tmp
@@ -981,6 +1136,10 @@ do_update_vars() {
     auth="$REPLY"
     read_keep "Web UI 目录名称 (external-ui-name)" "${external_ui_name:-Default}" 0
     external_ui_name="$REPLY"
+    read_keep "Web 管理监听 external-controller（如 127.0.0.1:9090 或仅端口，输入 - 关闭）" "$external_controller" 1
+    external_controller="$REPLY"
+    read_keep "Web UI 目录 external-ui（默认 ui，输入 - 留空）" "${external_ui:-ui}" 1
+    external_ui="$REPLY"
     validate_settings_values || return 1
 
     local ext_ans

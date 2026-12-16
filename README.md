@@ -52,10 +52,10 @@ mihomo-manage           # Windows（自动提权）
 | 选项 | 功能 |
 |------|------|
 | 1 | 安装 / 重新安装 Mihomo 服务（自动在线下载内核、Geo 数据、Web UI、NSSM） |
-| 2 | 检查服务状态 |
+| 2 | 检查服务状态并按需显示 Web UI 地址 |
 | 3 | 卸载服务（可选择保留管理器，或彻底卸载管理器） |
 | 4 | 更新订阅（默认使用已保存的订阅链接，可输入新链接） |
-| 5 | 修改配置变量（secret / auth / UI / 端口 / TUN / DNS） |
+| 5 | 修改配置变量（secret / auth / UI / external-controller / external-ui / 端口 / TUN / DNS） |
 | 6 | 订阅自动更新设置（关闭 / 每天 / 每 12 小时 / 每周） |
 | 0 | 退出 |
 
@@ -96,10 +96,17 @@ mihomo-manage           # Windows（自动提权）
 |------|------|
 | `config.yaml` | 控制块 + 订阅内容（最终配置，每次组装生成） |
 | `subscription.yaml` | 订阅原文（不含控制块） |
-| `user-settings.json` | 用户配置持久化（订阅链接、secret、auth、UI 名称、端口/TUN/DNS、自动更新频率等） |
+| `user-settings.json` | 用户配置持久化（订阅链接、secret、auth、UI 名称、external-controller、external-ui、端口/TUN/DNS、自动更新频率等） |
 | `backups/` | 自动备份（保留最近 5 份） |
 
 控制块支持的扩展配置项：`mixed-port`、`allow-lan`、`ipv6`、`tun.enable`、`tun.stack`、`tun.device`、`tun.auto-route`、`dns.enable`、`dns.listen`、`dns.nameserver`、`dns.fallback`。
+
+### Web 管理面板（external-controller / external-ui）
+
+- `external-controller` 默认 `127.0.0.1:9090`，可自定义端口（仅输入端口如 `9091` 会自动补全为 `127.0.0.1:9091`），留空 / `-` / `off` 可关闭。
+- `external-ui` 默认 `ui`，对应配置目录下的 `ui/<external-ui-name>`；安装时 Web UI 会下载到该目录。
+- 启用前会检测目标端口是否被占用：若被其他进程占用会拒绝保存并提示占用进程；若仅被当前 Mihomo 服务自身占用（更新其他配置）则允许。
+- 启用后访问 `http://<external-controller>/ui/`，密钥为 `secret`（例如默认 `http://127.0.0.1:9090/ui/`）。
 
 ## 开发与仓库结构
 

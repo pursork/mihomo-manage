@@ -10,7 +10,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
     exit 1
 }
 
-$RepoRef = 'v2.0.2'
+$RepoRef = 'v2.0.3'
 $RepoRaw = 'https://raw.githubusercontent.com/pursork/mihomo-manage/' + $RepoRef
 $GhProxy = if ($null -ne $env:MIHOMO_GH_PROXY) { $env:MIHOMO_GH_PROXY } else { 'https://gh-proxy.com/' }
 $script:PreferProxy = $false
