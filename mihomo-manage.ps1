@@ -1,4 +1,4 @@
-﻿# Mihomo 管理工具 Windows v2.0
+# Mihomo 管理工具 Windows v2.0
 param(
     [switch]$BootstrapInstall,
     [switch]$AutoUpdateSub
@@ -90,6 +90,7 @@ function Save-State {
         target_dir   = $script:TargetDir
     }
     $json = $obj | ConvertTo-Json
+    Clear-FileHidden $StateFile
     [IO.File]::WriteAllText($StateFile, $json, (New-Object Text.UTF8Encoding($false)))
     Restrict-FileAcl $StateFile
 }
@@ -211,6 +212,34 @@ function Clear-FileHidden {
     if (Test-Path -LiteralPath $Path) {
         try { & attrib.exe -H -S $Path | Out-Null } catch { }
     }
+}
+
+function Clear-TreeAttributes {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        try { & attrib.exe -H -S -R (Join-Path $Path '*') /S /D | Out-Null } catch { }
+        try { & attrib.exe -H -S -R $Path | Out-Null } catch { }
+    }
+}
+
+function Get-ServiceImagePath {
+    param([string]$Name)
+    $reg = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $Name
+    try {
+        $item = Get-ItemProperty -LiteralPath $reg -Name ImagePath -ErrorAction Stop
+        $img = [string]$item.ImagePath
+        if ([string]::IsNullOrWhiteSpace($img)) { return '' }
+        $img = $img.Trim()
+        if ($img.StartsWith('\??\')) { $img = $img.Substring(4) }
+        if ($img.StartsWith('"')) {
+            $end = $img.IndexOf('"', 1)
+            if ($end -gt 1) { $img = $img.Substring(1, $end - 1) } else { $img = $img.Trim('"') }
+        } else {
+            $m = [regex]::Match($img, '^(.*?\.exe)(?:\s|$)', 'IgnoreCase')
+            if ($m.Success) { $img = $m.Groups[1].Value }
+        }
+        return $img
+    } catch { return '' }
 }
 
 # ── 用户配置 JSON ─────────────────────────────────────────────────────────────
@@ -599,14 +628,21 @@ function Install-Mihomo {
     Write-Step '安装 Mihomo'
     Add-InstallLog ("===== 开始安装 service=" + $script:ServiceName + " target=" + $script:TargetDir + " =====")
     if (Test-ServiceInstalled) {
-        # 只有安装文件完整时才视为已安装；否则视为失败残留并清理后重装
-        if ((Test-Path -LiteralPath $script:MihomoExe) -and (Test-Path -LiteralPath $script:NssmExe)) {
+        # 必须同时满足：文件完整 + 服务实际镜像路径就是本安装目录的 nssm.exe，才视为健康安装
+        $healthy = $false
+        $actualImg = Get-ServiceImagePath $script:ServiceName
+        if ($actualImg -and (Test-Path -LiteralPath $script:MihomoExe) -and (Test-Path -LiteralPath $script:NssmExe)) {
+            try {
+                $healthy = ([IO.Path]::GetFullPath($actualImg) -ieq [IO.Path]::GetFullPath($script:NssmExe))
+            } catch { $healthy = $false }
+        }
+        if ($healthy) {
             Write-Warn ("服务 '" + $script:ServiceName + "' 已存在。如需重新安装，请先通过选项 3 卸载。")
-            Add-InstallLog '服务已存在且文件完整，中止安装。'
+            Add-InstallLog ('服务已存在且路径匹配，中止安装。image=' + $actualImg)
             return $false
         }
-        Write-Warn ("检测到残留服务 '" + $script:ServiceName + "'（安装文件缺失），正在清理后重新安装...")
-        Add-InstallLog '检测到残留服务，尝试删除。'
+        Write-Warn ("检测到残留或路径不一致的服务 '" + $script:ServiceName + "'（当前镜像: " + $actualImg + "），正在清理后重新安装...")
+        Add-InstallLog ('检测到残留/不匹配服务，当前镜像=' + $actualImg)
         try { & sc.exe stop $script:ServiceName | Out-Null } catch { }
         try { & sc.exe delete $script:ServiceName | Out-Null } catch { }
         $gone = $false
@@ -620,6 +656,7 @@ function Install-Mihomo {
             return $false
         }
         Write-OK '残留服务已清理。'
+        Add-InstallLog '残留服务已清理。'
     }
 
     $settings = New-SettingsDefaults
@@ -730,7 +767,10 @@ function Install-Mihomo {
         Clear-FileHidden $script:NssmExe
         Copy-Item -LiteralPath $nssmFile.FullName -Destination $script:NssmExe -Force
         $uiDest = Join-Path (Join-Path $script:ConfDir 'ui') ([string]$settings['external_ui_name'])
-        if (Test-Path -LiteralPath $uiDest) { Remove-Item -LiteralPath $uiDest -Recurse -Force }
+        if (Test-Path -LiteralPath $uiDest) {
+            Clear-TreeAttributes $uiDest
+            Remove-Item -LiteralPath $uiDest -Recurse -Force
+        }
         New-Item -ItemType Directory -Force -Path $uiDest | Out-Null
         Get-ChildItem -LiteralPath $uiRoot -Force | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination $uiDest -Recurse -Force

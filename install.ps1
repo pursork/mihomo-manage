@@ -1,4 +1,4 @@
-﻿# Mihomo 管理工具 Windows 一行安装脚本 v2.0
+# Mihomo 管理工具 Windows 一行安装脚本 v2.0
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/pursork/mihomo-manage/main/install.ps1 | iex"
 $ErrorActionPreference = 'Stop'
@@ -10,7 +10,8 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
     exit 1
 }
 
-$RepoRaw = 'https://raw.githubusercontent.com/pursork/mihomo-manage/main'
+$RepoRef = 'v2.0.1'
+$RepoRaw = 'https://raw.githubusercontent.com/pursork/mihomo-manage/' + $RepoRef
 $GhProxy = if ($null -ne $env:MIHOMO_GH_PROXY) { $env:MIHOMO_GH_PROXY } else { 'https://gh-proxy.com/' }
 $script:PreferProxy = $false
 
@@ -27,11 +28,17 @@ function Invoke-FetchTextFile {
     $candidates.Add($Url)
     if (-not $script:PreferProxy -and $GhProxy) { $candidates.Add($GhProxy.TrimEnd('/') + '/' + $Url) }
     $lastErr = ''
+    $tmp = $OutFile + '.download'
     foreach ($u in $candidates) {
         try {
-            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
-            Invoke-WebRequest -Uri $u -OutFile $OutFile -UseBasicParsing -TimeoutSec 120
-            if ((Test-Path -LiteralPath $OutFile) -and ((Get-Item -LiteralPath $OutFile).Length -gt 0)) {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            # 先落盘为原始字节，再以 UTF-8 读取并统一写为“UTF-8 + BOM”，供 Windows PowerShell 5.1 -File 正确解析中文
+            Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -TimeoutSec 120
+            if ((Test-Path -LiteralPath $tmp) -and ((Get-Item -LiteralPath $tmp).Length -gt 0)) {
+                $text = [IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8)
+                if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+                [IO.File]::WriteAllText($OutFile, $text, (New-Object Text.UTF8Encoding($true)))
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
                 if ($u -ne $Url) { $script:PreferProxy = $true }
                 return
             }
@@ -39,6 +46,7 @@ function Invoke-FetchTextFile {
             $lastErr = $_.Exception.Message
         }
     }
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     throw "下载失败：$Url（$lastErr）"
 }
 
