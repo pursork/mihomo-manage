@@ -1,10 +1,14 @@
-﻿#Requires -Version 5.1
-# Mihomo 管理工具 Windows 一行安装脚本 v2.0
+﻿# Mihomo 管理工具 Windows 一行安装脚本 v2.0
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/pursork/mihomo-manage/main/install.ps1 | iex"
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
+if ($PSVersionTable.PSVersion.Major -lt 5) {
+    Write-Host '  [错误] 需要 PowerShell 5.1 或更高版本。' -ForegroundColor Red
+    exit 1
+}
 
 $RepoRaw = 'https://raw.githubusercontent.com/pursork/mihomo-manage/main'
 $GhProxy = if ($null -ne $env:MIHOMO_GH_PROXY) { $env:MIHOMO_GH_PROXY } else { 'https://gh-proxy.com/' }
@@ -88,6 +92,20 @@ try {
     exit 1
 }
 
-# 进入交互式安装流程
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ManagerScript -BootstrapInstall
-exit $LASTEXITCODE
+# 进入交互式安装流程（无论成功、失败或子进程异常退出，都在此窗口等待，避免闪退）
+$childExit = 0
+try {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ManagerScript -BootstrapInstall
+    $childExit = $LASTEXITCODE
+} catch {
+    Write-Host ("`n  [错误] 启动管理器失败：" + $_.Exception.Message) -ForegroundColor Red
+    $childExit = 1
+}
+if ($childExit -ne 0) {
+    Write-Host ''
+    Write-Host '  安装未完成，详细错误已写入日志。' -ForegroundColor Yellow
+    Write-Host ('  日志文件：' + (Join-Path $ManagerDir 'logs\install.log')) -ForegroundColor Yellow
+}
+Write-Host ''
+Read-Host '  按 Enter 退出' | Out-Null
+exit $childExit

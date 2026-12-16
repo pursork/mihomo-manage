@@ -1,8 +1,13 @@
-﻿#Requires -Version 5.1
+﻿# Mihomo 管理工具 Windows v2.0
 param(
     [switch]$BootstrapInstall,
     [switch]$AutoUpdateSub
 )
+
+if ($PSVersionTable.PSVersion.Major -lt 5) {
+    Write-Host '  [错误] 需要 PowerShell 5.1 或更高版本。' -ForegroundColor Red
+    exit 1
+}
 
 # ── 管理员权限检查与自动提权 ──────────────────────────────────────────────────
 function Test-IsAdmin {
@@ -98,6 +103,18 @@ function Add-AutoLog {
         }
         $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         Add-Content -LiteralPath $LogFile -Value ("[" + $ts + "] " + $Message) -Encoding UTF8
+    } catch { }
+}
+
+function Add-InstallLog {
+    param([string]$Message)
+    try {
+        if (-not (Test-Path -LiteralPath $LogDir)) {
+            New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+        }
+        $logPath = Join-Path $LogDir 'install.log'
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Add-Content -LiteralPath $logPath -Value ("[" + $ts + "] " + $Message) -Encoding UTF8
     } catch { }
 }
 
@@ -580,9 +597,29 @@ function Start-MihomoService {
 # ── 安装 ──────────────────────────────────────────────────────────────────────
 function Install-Mihomo {
     Write-Step '安装 Mihomo'
+    Add-InstallLog ("===== 开始安装 service=" + $script:ServiceName + " target=" + $script:TargetDir + " =====")
     if (Test-ServiceInstalled) {
-        Write-Warn ("服务 '" + $script:ServiceName + "' 已存在。如需重新安装，请先通过选项 3 卸载。")
-        return $false
+        # 只有安装文件完整时才视为已安装；否则视为失败残留并清理后重装
+        if ((Test-Path -LiteralPath $script:MihomoExe) -and (Test-Path -LiteralPath $script:NssmExe)) {
+            Write-Warn ("服务 '" + $script:ServiceName + "' 已存在。如需重新安装，请先通过选项 3 卸载。")
+            Add-InstallLog '服务已存在且文件完整，中止安装。'
+            return $false
+        }
+        Write-Warn ("检测到残留服务 '" + $script:ServiceName + "'（安装文件缺失），正在清理后重新安装...")
+        Add-InstallLog '检测到残留服务，尝试删除。'
+        try { & sc.exe stop $script:ServiceName | Out-Null } catch { }
+        try { & sc.exe delete $script:ServiceName | Out-Null } catch { }
+        $gone = $false
+        for ($i = 0; $i -lt 10; $i++) {
+            Start-Sleep -Seconds 1
+            if (-not (Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue)) { $gone = $true; break }
+        }
+        if (-not $gone) {
+            Write-Fail ("无法清理残留服务 '" + $script:ServiceName + "'，请以管理员身份执行：sc delete " + $script:ServiceName)
+            Add-InstallLog '残留服务删除失败。'
+            return $false
+        }
+        Write-OK '残留服务已清理。'
     }
 
     $settings = New-SettingsDefaults
@@ -676,6 +713,9 @@ function Install-Mihomo {
         [IO.File]::WriteAllText($candidate, $mergedContent, (New-Object Text.UTF8Encoding($false)))
 
         New-Item -ItemType Directory -Force -Path $script:ConfDir | Out-Null
+        foreach ($f in @($script:MihomoExe, (Join-Path $script:ConfDir 'GeoIP.dat'), (Join-Path $script:ConfDir 'GeoSite.dat'), $script:NssmExe)) {
+            Clear-FileHidden $f
+        }
         Copy-Item -LiteralPath $exe.FullName -Destination $script:MihomoExe -Force
         Copy-Item -LiteralPath $geoIpTemp -Destination (Join-Path $script:ConfDir 'GeoIP.dat') -Force
         Copy-Item -LiteralPath $geoSiteTemp -Destination (Join-Path $script:ConfDir 'GeoSite.dat') -Force
@@ -683,9 +723,11 @@ function Install-Mihomo {
             throw ('配置校验失败：' + $script:LastValidationError)
         }
         Write-OK '配置校验通过。'
+        Add-InstallLog '配置校验通过。'
 
         # 写入文件
         Write-Step '写入配置与文件'
+        Clear-FileHidden $script:NssmExe
         Copy-Item -LiteralPath $nssmFile.FullName -Destination $script:NssmExe -Force
         $uiDest = Join-Path (Join-Path $script:ConfDir 'ui') ([string]$settings['external_ui_name'])
         if (Test-Path -LiteralPath $uiDest) { Remove-Item -LiteralPath $uiDest -Recurse -Force }
@@ -697,11 +739,13 @@ function Install-Mihomo {
         Write-ConfigContent $mergedContent
         Write-UserSettings $settings
         Save-State
+        Add-InstallLog '文件写入完成，进入 ACL 与服务注册。'
 
         # 隐藏属性与 ACL
         try { & attrib.exe +H +S $script:TargetDir | Out-Null } catch { }
         try { & attrib.exe +H +S (Join-Path $script:TargetDir '*') /S /D | Out-Null } catch { }
         Restrict-DirAcl $script:TargetDir
+        Add-InstallLog '隐藏属性与 ACL 处理完成。'
 
         # 注册服务
         Write-Step '注册 Windows 服务'
@@ -723,11 +767,13 @@ function Install-Mihomo {
             } finally {
                 $ErrorActionPreference = $oldEap
             }
+            Add-InstallLog ("NSSM: nssm " + ($cmd -join ' ') + " => exit=" + $code + " out=" + ($out -replace "`r?`n", ' ').Trim())
             if ($code -ne 0) {
                 throw ('NSSM 命令失败（退出码 ' + $code + '）：nssm ' + ($cmd -join ' ') + ' ' + $out.Trim())
             }
         }
         Write-OK ("服务 '" + $script:ServiceName + "' 已注册（延时自启动）。")
+        Add-InstallLog 'NSSM 服务注册完成。'
 
         Write-Step '启动服务'
         try { & $script:NssmExe start $script:ServiceName | Out-Null } catch { }
@@ -751,11 +797,17 @@ function Install-Mihomo {
         Write-Host '================================================' -ForegroundColor Green
         return $true
     } catch {
-        Write-Fail $_.Exception.Message
+        $errMsg = $_.Exception.Message
+        Add-InstallLog ("安装异常：" + $errMsg)
+        Add-InstallLog ("异常位置：" + ($_.InvocationInfo.PositionMessage -replace "`r?`n", ' '))
+        Add-InstallLog ("堆栈：" + ($_.ScriptStackTrace -replace "`r?`n", ' | '))
+        Write-Fail $errMsg
         # 清理本次可能残留的半成品服务与目录
-        if (Test-ServiceInstalled) {
-            try { & sc.exe delete $script:ServiceName | Out-Null } catch { }
-        }
+        try {
+            if (Test-ServiceInstalled) {
+                try { & sc.exe delete $script:ServiceName | Out-Null } catch { }
+            }
+        } catch { }
         if (-not $targetExisted -and (Test-Path -LiteralPath $script:TargetDir)) {
             try {
                 try { & attrib.exe -H -S -R (Join-Path $script:TargetDir '*') /S /D | Out-Null } catch { }
@@ -763,9 +815,10 @@ function Install-Mihomo {
                 Remove-Item -LiteralPath $script:TargetDir -Recurse -Force -ErrorAction SilentlyContinue
             } catch { }
         }
+        Add-InstallLog '安装失败清理完成。'
         return $false
     } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
 }
 
@@ -1151,14 +1204,16 @@ if ($AutoUpdateSub) {
 }
 
 if ($BootstrapInstall) {
-    $ok = Install-Mihomo
-    if ($ok) {
-        Pause-Return "`n  按 Enter 退出"
-        exit 0
-    } else {
-        Pause-Return "`n  按 Enter 退出"
-        exit 1
+    $ok = $false
+    try {
+        $ok = Install-Mihomo
+    } catch {
+        Add-InstallLog ("引导安装未捕获异常：" + $_.Exception.Message)
+        Add-InstallLog ("位置：" + ($_.InvocationInfo.PositionMessage -replace "`r?`n", ' '))
+        Write-Fail $_.Exception.Message
+        $ok = $false
     }
+    if ($ok) { exit 0 } else { exit 1 }
 }
 
 while ($true) {
