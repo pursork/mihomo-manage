@@ -261,6 +261,16 @@ function Get-ServiceImagePath {
 }
 
 # ── 用户配置 JSON ─────────────────────────────────────────────────────────────
+function Get-UiFolderPath {
+    param([string]$Base, [string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Base)) { $Base = 'ui' }
+    if ([string]::IsNullOrWhiteSpace($Name)) { $Name = 'Default' }
+    $baseNorm = $Base.Trim().Replace('\', '/').TrimEnd('/')
+    if ([string]::IsNullOrWhiteSpace($baseNorm)) { $baseNorm = 'ui' }
+    $rel = ($baseNorm + '/' + $Name).Replace('/', '\')
+    return (Join-Path $script:ConfDir $rel)
+}
+
 function New-SettingsDefaults {
     return [ordered]@{
         secret                    = ''
@@ -340,15 +350,17 @@ function New-ControlBlock {
     }
     $ui = [string]$Settings['external_ui_name']
     if ([string]::IsNullOrWhiteSpace($ui)) { $ui = 'Default' }
-    $lines.Add('external-ui-name: "' + (ConvertTo-YamlEscaped $ui) + '"')
+    # mihomo 的 HTTP UI 路由固定为 /ui，只按 external-ui 指向的目录提供文件；
+    # 这里写入“基础目录/UI 子目录名”，不再单独写 external-ui-name（否则下载路径会二次拼接）。
+    $uiBase = [string]$Settings['external_ui']
+    if (-not [string]::IsNullOrWhiteSpace($uiBase)) {
+        $uiBase = $uiBase.Trim().TrimEnd('/')
+        $lines.Add('external-ui: "' + (ConvertTo-YamlEscaped ($uiBase + '/' + $ui)) + '"')
+    }
     $lines.Add('external-ui-url: "https://codeload.github.com/MetaCubeX/metacubexd/zip/refs/heads/gh-pages"')
     $controller = [string]$Settings['external_controller']
     if (-not [string]::IsNullOrWhiteSpace($controller)) {
         $lines.Add('external-controller: "' + (ConvertTo-YamlEscaped $controller.Trim()) + '"')
-    }
-    $externalUi = [string]$Settings['external_ui']
-    if (-not [string]::IsNullOrWhiteSpace($externalUi)) {
-        $lines.Add('external-ui: "' + (ConvertTo-YamlEscaped $externalUi.Trim()) + '"')
     }
     if (-not [string]::IsNullOrWhiteSpace([string]$Settings['mixed_port'])) {
         $lines.Add('mixed-port: ' + [string]$Settings['mixed_port'])
@@ -925,7 +937,7 @@ function Install-Mihomo {
         Write-Step '写入配置与文件'
         Clear-FileHidden $script:NssmExe
         Copy-Item -LiteralPath $nssmFile.FullName -Destination $script:NssmExe -Force
-        $uiDest = Join-Path (Join-Path $script:ConfDir 'ui') ([string]$settings['external_ui_name'])
+        $uiDest = Get-UiFolderPath ([string]$settings['external_ui']) ([string]$settings['external_ui_name'])
         if (Test-Path -LiteralPath $uiDest) {
             Clear-TreeAttributes $uiDest
             Remove-Item -LiteralPath $uiDest -Recurse -Force
@@ -1161,6 +1173,8 @@ function Update-Variables {
     $settings = Read-UserSettings
     $oldUi = [string]$settings['external_ui_name']
     if ([string]::IsNullOrWhiteSpace($oldUi)) { $oldUi = 'Default' }
+    $oldUiBase = [string]$settings['external_ui']
+    if ([string]::IsNullOrWhiteSpace($oldUiBase)) { $oldUiBase = 'ui' }
     Write-Host '  直接按 Enter 保留当前值；输入 - 清空可选项。'
     $settings['secret'] = Read-KeepValue 'Web 管理密钥 (secret)' ([string]$settings['secret']) -AllowClear
     $settings['auth'] = Read-KeepValue 'HTTP/SOCKS 认证 (user:pass)' ([string]$settings['auth']) -AllowClear
@@ -1188,12 +1202,22 @@ function Update-Variables {
     $result = Invoke-TransactionalUpdate -NewSettings $settings -SubContent $subContent -RestartIfRunning $restartIfRunning
     if ($result) {
         $newUi = [string]$settings['external_ui_name']
-        if ($newUi -and $newUi -ne $oldUi) {
-            $oldUiDir = Join-Path (Join-Path $script:ConfDir 'ui') $oldUi
-            $newUiDir = Join-Path (Join-Path $script:ConfDir 'ui') $newUi
-            if ((Test-Path -LiteralPath $oldUiDir) -and -not (Test-Path -LiteralPath $newUiDir)) {
+        if ([string]::IsNullOrWhiteSpace($newUi)) { $newUi = 'Default' }
+        $oldUiDir = Get-UiFolderPath $oldUiBase $oldUi
+        $newUiDir = Get-UiFolderPath ([string]$settings['external_ui']) $newUi
+        $legacyUiDir = Get-UiFolderPath 'ui' $newUi
+        if (-not (Test-Path -LiteralPath $newUiDir)) {
+            $srcUiDir = $null
+            if ($oldUiDir -and ($oldUiDir -ine $newUiDir) -and (Test-Path -LiteralPath $oldUiDir)) {
+                $srcUiDir = $oldUiDir
+            } elseif ((Test-Path -LiteralPath $legacyUiDir) -and ($legacyUiDir -ine $newUiDir)) {
+                $srcUiDir = $legacyUiDir
+            }
+            if ($srcUiDir) {
                 try {
-                    Copy-Item -LiteralPath $oldUiDir -Destination $newUiDir -Recurse -Force
+                    $uiParent = Split-Path -Parent $newUiDir
+                    if ($uiParent) { New-Item -ItemType Directory -Force -Path $uiParent | Out-Null }
+                    Copy-Item -LiteralPath $srcUiDir -Destination $newUiDir -Recurse -Force
                     try { & attrib.exe +H +S $newUiDir /S /D | Out-Null } catch { }
                 } catch { }
             }

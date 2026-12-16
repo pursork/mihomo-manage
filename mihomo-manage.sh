@@ -273,6 +273,14 @@ yaml_escape() {
     printf '%s' "$s"
 }
 
+ui_folder_path() {
+    local base="${1:-ui}"
+    local name="${2:-Default}"
+    base="${base%/}"
+    [[ -z "$base" ]] && base="ui"
+    printf '%s' "$CONF_DIR/$base/$name"
+}
+
 split_comma_lines() {
     local raw="$1" item
     local -a items=()
@@ -292,13 +300,15 @@ build_control_block() {
     if [[ -n "$auth" ]]; then
         printf 'authentication:\n  - "%s"\n' "$(yaml_escape "$auth")"
     fi
-    printf 'external-ui-name: "%s"\n' "$(yaml_escape "$ui")"
+    # mihomo 的 HTTP UI 路由固定为 /ui，且只按 external-ui 指向的目录提供文件；
+    # 因此这里写入“基础目录/UI 子目录名”，不再单独写 external-ui-name（否则下载路径会二次拼接）。
+    if [[ -n "$external_ui" ]]; then
+        local ui_base="${external_ui%/}"
+        printf 'external-ui: "%s"\n' "$(yaml_escape "${ui_base}/${ui}")"
+    fi
     printf 'external-ui-url: "https://codeload.github.com/MetaCubeX/metacubexd/zip/refs/heads/gh-pages"\n'
     if [[ -n "$external_controller" ]]; then
         printf 'external-controller: "%s"\n' "$(yaml_escape "$external_controller")"
-    fi
-    if [[ -n "$external_ui" ]]; then
-        printf 'external-ui: "%s"\n' "$(yaml_escape "$external_ui")"
     fi
     [[ -n "$mixed_port" ]] && printf 'mixed-port: %s\n' "$mixed_port"
     [[ -n "$allow_lan" ]] && printf 'allow-lan: %s\n' "$allow_lan"
@@ -881,9 +891,10 @@ do_install() {
     fi
 
     step "写入配置与文件"
-    mkdir -p "$CONF_DIR/ui"
-    rm -rf "${CONF_DIR:?}/ui/$external_ui_name"
-    cp -r "$tmp/ui" "$CONF_DIR/ui/$external_ui_name"
+    ui_dest="$(ui_folder_path "$external_ui" "$external_ui_name")"
+    mkdir -p "$(dirname "$ui_dest")"
+    rm -rf "$ui_dest"
+    cp -r "$tmp/ui" "$ui_dest"
     cp "$tmp/subscription.yaml" "$SUBSCRIPTION_FILE"
     cp "$tmp/config.yaml" "$CONFIG_FILE"
     save_settings || { fail "保存用户配置失败。"; return 1; }
@@ -1129,6 +1140,7 @@ do_update_vars() {
     fi
 
     local old_ui_name="${external_ui_name:-Default}"
+    local old_ui_base="${external_ui:-ui}"
     echo "  直接按 Enter 保留当前值；输入 - 清空可选项。" >&2
     read_keep "Web 管理密钥 (secret)" "$secret" 1
     secret="$REPLY"
@@ -1160,9 +1172,20 @@ do_update_vars() {
     fi
     ok "新配置校验通过。"
 
-    if [[ "$external_ui_name" != "$old_ui_name" && -d "$CONF_DIR/ui/$old_ui_name" && ! -d "$CONF_DIR/ui/$external_ui_name" ]]; then
-        mkdir -p "$CONF_DIR/ui"
-        cp -r "$CONF_DIR/ui/$old_ui_name" "$CONF_DIR/ui/$external_ui_name" 2>/dev/null || true
+    local new_ui_dir old_ui_dir legacy_ui_dir src_ui_dir=""
+    new_ui_dir="$(ui_folder_path "$external_ui" "$external_ui_name")"
+    old_ui_dir="$(ui_folder_path "$old_ui_base" "$old_ui_name")"
+    legacy_ui_dir="$CONF_DIR/ui/$external_ui_name"
+    if [[ ! -d "$new_ui_dir" ]]; then
+        if [[ "$old_ui_dir" != "$new_ui_dir" && -d "$old_ui_dir" ]]; then
+            src_ui_dir="$old_ui_dir"
+        elif [[ "$legacy_ui_dir" != "$new_ui_dir" && -d "$legacy_ui_dir" ]]; then
+            src_ui_dir="$legacy_ui_dir"
+        fi
+        if [[ -n "$src_ui_dir" ]]; then
+            mkdir -p "$(dirname "$new_ui_dir")"
+            cp -r "$src_ui_dir" "$new_ui_dir" 2>/dev/null || true
+        fi
     fi
 
     local was_running=0 restart_now=0

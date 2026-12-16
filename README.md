@@ -103,8 +103,9 @@ mihomo-manage           # Windows（自动提权）
 
 ### Web 管理面板（external-controller / external-ui）
 
+- `external-ui` 默认 `ui`，作为配置目录下的 UI 基础目录；实际 UI 文件位于 `<external-ui>/<external-ui-name>`，控制块会自动合并为 `external-ui: "ui/<external-ui-name>"`（不再单独写 `external-ui-name`，避免 Mihomo 下载路径二次拼接）。
+- Web UI 的 HTTP 路由固定挂载在 `/ui`，与目录名无关：例如 `external-controller: 127.0.0.1:19090`、`external-ui-name: RK` 时，访问地址是 `http://127.0.0.1:19090/ui/`，而不是 `/rk/`。
 - `external-controller` 默认 `127.0.0.1:9090`，可自定义端口（仅输入端口如 `9091` 会自动补全为 `127.0.0.1:9091`），留空 / `-` / `off` 可关闭。
-- `external-ui` 默认 `ui`，对应配置目录下的 `ui/<external-ui-name>`；安装时 Web UI 会下载到该目录。
 - 启用前会检测目标端口是否被占用：若被其他进程占用会拒绝保存并提示占用进程；若仅被当前 Mihomo 服务自身占用（更新其他配置）则允许。
 - 启用后访问 `http://<external-controller>/ui/`，密钥为 `secret`（例如默认 `http://127.0.0.1:9090/ui/`）。
 
