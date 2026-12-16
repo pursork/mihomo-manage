@@ -1,0 +1,21 @@
+# 本地二进制与运行数据（安装时在线下载）
+*.exe
+mihomo-linux-amd64
+mihomo-linux-arm64
+*.dat
+*.db
+*.mmdb
+conf/
+ui/
+
+# 压缩包与日志
+*.zip
+*.log
+*.tmp
+backups/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
