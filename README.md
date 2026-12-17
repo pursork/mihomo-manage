@@ -57,6 +57,7 @@ mihomo-manage           # Windows（自动提权）
 | 4 | 更新订阅（默认使用已保存的订阅链接，可输入新链接） |
 | 5 | 修改配置变量（secret / auth / UI / external-controller / external-ui / 端口 / TUN / DNS） |
 | 6 | 订阅自动更新设置（关闭 / 每天 / 每 12 小时 / 每周） |
+| 7 | 订阅请求设置（HWID 开关 / 手动 HWID / User-Agent / 测试拉取） |
 | 0 | 退出 |
 
 ### 可靠性设计
@@ -108,6 +109,20 @@ mihomo-manage           # Windows（自动提权）
 - `external-controller` 默认 `127.0.0.1:9090`，可自定义端口（仅输入端口如 `9091` 会自动补全为 `127.0.0.1:9091`），留空 / `-` / `off` 可关闭。
 - 启用前会检测目标端口是否被占用：若被其他进程占用会拒绝保存并提示占用进程；若仅被当前 Mihomo 服务自身占用（更新其他配置）则允许。
 - 启用后访问 `http://<external-controller>/ui/`，密钥为 `secret`（例如默认 `http://127.0.0.1:9090/ui/`）。
+
+### HWID 订阅兼容（Remnawave / 3x-ui）
+
+部分面板开启 HWID 设备限制后要求订阅请求携带设备标识，否则返回 404 或空配置。管理器提供选项 7 `订阅请求设置（HWID / User-Agent）`：
+
+- **HWID 默认关闭**；安装时会询问是否开启，也可在选项 7 中随时开关。
+- 开启后请求头发送：
+  - `x-hwid`：默认按 FlClashX 兼容算法生成（Windows 基于 `MachineGuid`，Linux 基于 `machine-id`，取 SHA-256 前 16 位大写十六进制），同一台机器结果稳定。
+  - `x-device-os`、`x-ver-os`、`x-device-model`。
+- **手动 HWID 覆盖**：可在选项 7 中填写固定 HWID（10~64 位，仅允许字母、数字、`=`、`-`；输入 `-` 恢复自动生成），用于服务商要求的设备绑定。
+- **User-Agent**：内置预设 `FlClashX/0.5.12`（默认），支持自定义或恢复预设。
+- 选项 7 提供“测试拉取订阅”，成功时显示 HTTP 状态、内容大小、当前发送的 HWID 与服务端 `x-hwid-active` 状态。
+- 服务端返回 `x-hwid-not-supported`、`x-hwid-max-devices-reached`、`x-hwid-limit` 或 HTTP 403/404 时会给出明确提示并保留现有配置，不会覆盖可用订阅。
+- 关闭 HWID 时不发送 `x-hwid` 等设备请求头。
 
 ## 开发与仓库结构
 

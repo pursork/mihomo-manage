@@ -293,6 +293,9 @@ function New-SettingsDefaults {
         dns_nameserver            = ''
         dns_fallback              = ''
         auto_update_sub           = 'off'
+        hwid_enabled              = 'false'
+        hwid_override             = ''
+        subscription_user_agent   = 'FlClashX/0.5.12'
     }
 }
 
@@ -467,6 +470,203 @@ function Get-NormalizedBool {
     }
 }
 
+function Get-DeviceOsVersion {
+    $ver = ''
+    try {
+        $p = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        if ($p.PSObject.Properties['DisplayVersion'] -and -not [string]::IsNullOrWhiteSpace([string]$p.DisplayVersion)) {
+            $ver = [string]$p.DisplayVersion
+        }
+    } catch { }
+    if ([string]::IsNullOrWhiteSpace($ver)) { $ver = [Environment]::OSVersion.Version.ToString() }
+    return $ver
+}
+
+function Get-DeviceModelName {
+    $name = ''
+    try {
+        $p = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        if ($p.PSObject.Properties['ProductName'] -and -not [string]::IsNullOrWhiteSpace([string]$p.ProductName)) {
+            $name = [string]$p.ProductName
+        }
+    } catch { }
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = 'Windows' }
+    return $name
+}
+
+function Get-CompactHwidHash {
+    param([string]$Source)
+    if ([string]::IsNullOrEmpty($Source)) { $Source = 'unknown' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Source))
+    } finally {
+        $sha.Dispose()
+    }
+    $hex = -join ($bytes | ForEach-Object { $_.ToString('X2') })
+    return $hex.Substring(0, 16).ToUpperInvariant()
+}
+
+function Get-PlatformHwidAuto {
+    $guid = ''
+    try {
+        $p = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop
+        if ($p.PSObject.Properties['MachineGuid'] -and $p.MachineGuid) { $guid = [string]$p.MachineGuid }
+    } catch { }
+    if (-not [string]::IsNullOrWhiteSpace($guid)) {
+        # 与 FlClashX 完全一致：对 "StringValue(MachineGuid, <guid>)" 做 SHA-256，取前 16 位大写
+        return (Get-CompactHwidHash ('StringValue(MachineGuid, ' + $guid + ')'))
+    }
+    $productId = ''
+    try {
+        $v = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+        if ($v -and $v.PSObject.Properties['ProductId'] -and $v.ProductId) { $productId = [string]$v.ProductId }
+    } catch { }
+    return (Get-CompactHwidHash ($env:COMPUTERNAME + '-' + $productId + '-' + $env:PROCESSOR_ARCHITECTURE))
+}
+
+function Get-EffectiveHwid {
+    param([System.Collections.IDictionary]$Settings)
+    $manual = ''
+    if ($Settings.Contains('hwid_override')) { $manual = ([string]$Settings['hwid_override']).Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($manual)) { return $manual }
+    return (Get-PlatformHwidAuto)
+}
+
+function Normalize-SubscriptionRequestSettings {
+    param([System.Collections.IDictionary]$Settings)
+    $hw = Get-NormalizedBool ([string]$Settings['hwid_enabled']) $false
+    if ($null -eq $hw) { Write-Fail 'hwid_enabled 只能是 true 或 false。'; return $false }
+    $Settings['hwid_enabled'] = $hw
+    $ov = ([string]$Settings['hwid_override']).Trim()
+    if ($ov -and $ov -notmatch '^[a-zA-Z0-9=-]{10,64}$') {
+        Write-Fail '手动 HWID 必须为 10-64 位，仅允许字母、数字、= 和 -。'
+        return $false
+    }
+    $Settings['hwid_override'] = $ov
+    $ua = ([string]$Settings['subscription_user_agent']).Trim()
+    if ([string]::IsNullOrWhiteSpace($ua)) { $ua = 'FlClashX/0.5.12' }
+    if ($ua.Contains("`r") -or $ua.Contains("`n") -or $ua.Length -gt 255) {
+        Write-Fail 'User-Agent 不能包含换行且长度不能超过 255。'
+        return $false
+    }
+    $Settings['subscription_user_agent'] = $ua
+    return $true
+}
+
+function Get-SubscriptionResponse {
+    param([string]$Url, [System.Collections.IDictionary]$Settings)
+    $result = [ordered]@{
+        Success          = $false
+        Code             = 0
+        Content          = ''
+        Error            = ''
+        HwidActive       = $false
+        HwidNotSupported = $false
+        HwidMaxDevices   = $false
+        HwidLimit        = $false
+    }
+    if (-not (Normalize-SubscriptionRequestSettings $Settings)) {
+        $result.Error = '订阅请求设置无效。'
+        return $result
+    }
+    $ua = [string]$Settings['subscription_user_agent']
+    $hwidEnabled = ([string]$Settings['hwid_enabled'] -eq 'true')
+    $effectiveHwid = ''
+    if ($hwidEnabled) {
+        $effectiveHwid = Get-EffectiveHwid $Settings
+        if ($effectiveHwid -notmatch '^[a-zA-Z0-9=-]{10,64}$') {
+            $result.Error = '当前 HWID 无效（需 10-64 位字母、数字、= 或 -），请检查手动 HWID 设置。'
+            return $result
+        }
+    }
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'GET'
+        $req.Timeout = 60000
+        $req.ReadWriteTimeout = 60000
+        $req.AllowAutoRedirect = $true
+        $req.MaximumAutomaticRedirections = 10
+        $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+        $req.UserAgent = $ua
+        if ($hwidEnabled) {
+            $req.Headers.Add('x-hwid', $effectiveHwid)
+            $req.Headers.Add('x-device-os', 'Windows')
+            $req.Headers.Add('x-ver-os', (Get-DeviceOsVersion))
+            $req.Headers.Add('x-device-model', (Get-DeviceModelName))
+        }
+    } catch {
+        $result.Error = '创建订阅请求失败：' + $_.Exception.Message
+        return $result
+    }
+
+    $resp = $null
+    try {
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        } catch [System.Net.WebException] {
+            $we = $_.Exception
+            if ($we.Response) {
+                $resp = [System.Net.HttpWebResponse]$we.Response
+            } else {
+                $result.Error = '网络请求失败，请检查订阅链接和网络连接：' + $we.Message
+                return $result
+            }
+        }
+        $result.Code = [int]$resp.StatusCode
+        $hdrs = @{}
+        foreach ($k in $resp.Headers.AllKeys) {
+            $hdrs[([string]$k).ToLowerInvariant()] = [string]$resp.Headers[$k]
+        }
+        $stream = $resp.GetResponseStream()
+        if ($stream) {
+            $reader = New-Object System.IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)
+            try { $result.Content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        $boolOf = {
+            param([string]$Name)
+            if ($hdrs.ContainsKey($Name)) {
+                $v = ([string]$hdrs[$Name]).Trim().ToLowerInvariant()
+                return (@('true', '1', 'yes', 'y', 'on') -contains $v)
+            }
+            return $false
+        }
+        $result.HwidActive = & $boolOf 'x-hwid-active'
+        $result.HwidNotSupported = & $boolOf 'x-hwid-not-supported'
+        $result.HwidMaxDevices = & $boolOf 'x-hwid-max-devices-reached'
+        $result.HwidLimit = & $boolOf 'x-hwid-limit'
+        $currentHwid = if ($hwidEnabled) { $effectiveHwid } else { '[未启用]' }
+
+        if ($result.HwidMaxDevices -or $result.HwidLimit) {
+            $result.Error = '设备数量已达服务端上限（当前 HWID: ' + $currentHwid + '）。请在服务商面板删除旧设备或联系客服后重试。'
+            return $result
+        }
+        if ($result.HwidNotSupported) {
+            $result.Error = '服务端提示不支持当前 HWID 格式（当前 HWID: ' + $currentHwid + '）。请检查手动 HWID 或使用 FlClashX 兼容模式。'
+            return $result
+        }
+        if ($result.Code -eq 404 -or $result.Code -eq 403) {
+            if ($hwidEnabled) {
+                $result.Error = '订阅拉取失败（HTTP ' + $result.Code + '）。服务端可能拒绝了当前设备的 HWID（' + $currentHwid + '）或订阅链接已失效。'
+            } else {
+                $result.Error = '订阅拉取失败（HTTP ' + $result.Code + '）。该面板可能启用了 HWID 设备限制，请在 mihomo-manage 的“7. 订阅请求设置”中开启 HWID 后重试。'
+            }
+            return $result
+        }
+        if ($result.Code -lt 200 -or $result.Code -ge 300) {
+            $result.Error = '订阅拉取失败（HTTP ' + $result.Code + '）。'
+            return $result
+        }
+        $result.Success = $true
+        return $result
+    } catch {
+        $result.Error = '读取订阅响应失败：' + $_.Exception.Message
+        return $result
+    } finally {
+        if ($resp) { try { $resp.Close() } catch { } }
+    }
+}
+
 function Normalize-ExternalController {
     param([string]$Value)
     $v = ([string]$Value).Trim()
@@ -567,6 +767,7 @@ function Test-ControllerPortAvailable {
 
 function Test-SettingsValues {
     param([System.Collections.IDictionary]$Settings)
+    if (-not (Normalize-SubscriptionRequestSettings $Settings)) { return $false }
     if ([string]::IsNullOrWhiteSpace([string]$Settings['external_ui_name'])) { $Settings['external_ui_name'] = 'Default' }
     $ui = [string]$Settings['external_ui_name']
     if ($ui -notmatch '^[A-Za-z0-9._-]+$' -or $ui -eq '.' -or $ui -eq '..') {
@@ -845,12 +1046,20 @@ function Install-Mihomo {
     if ($ctrlInput -eq '') { $settings['external_controller'] = '127.0.0.1:9090' } else { $settings['external_controller'] = $ctrlInput }
     $extUiInput = (Read-Host '  Web UI 目录 external-ui（回车默认 ui）').Trim()
     if ($extUiInput -eq '') { $settings['external_ui'] = 'ui' } else { $settings['external_ui'] = $extUiInput }
+    $hwidAns = (Read-Host '  是否发送 HWID 设备标识以兼容 Remnawave / 3x-ui 面板？[y/N]').Trim()
+    if ($hwidAns -match '^[yY]') { $settings['hwid_enabled'] = 'true' } else { $settings['hwid_enabled'] = 'false' }
+    $settings['hwid_override'] = ''
+    $settings['subscription_user_agent'] = 'FlClashX/0.5.12'
 
     $extAns = (Read-Host '  是否自定义扩展配置（端口/TUN/DNS）？[y/N]').Trim()
     if ($extAns -match '^[yY]') {
         Read-ExtendedSettings $settings
     }
     if (-not (Test-SettingsValues $settings)) { return $false }
+    Write-Info ('订阅 User-Agent: ' + [string]$settings['subscription_user_agent'])
+    if ([string]$settings['hwid_enabled'] -eq 'true') {
+        Write-Info ('已启用 HWID 请求头，当前设备 HWID: ' + (Get-EffectiveHwid $settings))
+    }
 
     $tmp = Join-Path $env:TEMP ('mihomo-install-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -903,16 +1112,13 @@ function Install-Mihomo {
         # 订阅
         Write-Step '拉取订阅配置'
         $subTemp = Join-Path $tmp 'subscription.yaml'
-        try {
-            Invoke-WebRequest -Uri $settings['subscription_url'] -OutFile $subTemp -UseBasicParsing -TimeoutSec 60
-        } catch {
-            throw ('拉取订阅失败，请检查订阅链接和网络连接：' + $_.Exception.Message)
-        }
-        if (-not (Test-Path -LiteralPath $subTemp) -or ((Get-Item -LiteralPath $subTemp).Length -eq 0)) {
-            throw '订阅内容为空。'
-        }
-        $subContent = [IO.File]::ReadAllText($subTemp, [Text.Encoding]::UTF8)
+        $fetch = Get-SubscriptionResponse -Url ([string]$settings['subscription_url']) -Settings $settings
+        if (-not $fetch.Success) { throw $fetch.Error }
+        if ([string]::IsNullOrWhiteSpace($fetch.Content)) { throw '订阅内容为空。' }
+        [IO.File]::WriteAllText($subTemp, $fetch.Content, (New-Object Text.UTF8Encoding($false)))
+        $subContent = $fetch.Content
         Write-OK '订阅拉取成功。'
+        if ($fetch.HwidActive) { Write-Info '服务端已识别 HWID（x-hwid-active: true）。' }
 
         # 组装并校验（自动剔除订阅中与控制块冲突的顶层键）
         Write-Step '组装并校验配置'
@@ -1118,21 +1324,20 @@ function Update-SubscriptionCore {
     $tmp = Join-Path $env:TEMP ('mihomo-sub-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
+        $settings = Read-UserSettings
         Write-Step '拉取订阅配置'
-        $subTemp = Join-Path $tmp 'subscription.yaml'
-        try {
-            Invoke-WebRequest -Uri $NewUrl -OutFile $subTemp -UseBasicParsing -TimeoutSec 60
-        } catch {
-            Write-Fail ('拉取失败，请检查订阅链接和网络连接。现有配置未改动：' + $_.Exception.Message)
+        $fetch = Get-SubscriptionResponse -Url $NewUrl -Settings $settings
+        if (-not $fetch.Success) {
+            Write-Fail ($fetch.Error + ' 现有配置未改动。')
             return $false
         }
-        if (-not (Test-Path -LiteralPath $subTemp) -or ((Get-Item -LiteralPath $subTemp).Length -eq 0)) {
+        if ([string]::IsNullOrWhiteSpace($fetch.Content)) {
             Write-Fail '订阅内容为空，现有配置未改动。'
             return $false
         }
+        $subContent = $fetch.Content
         Write-OK '配置拉取成功。'
-        $subContent = [IO.File]::ReadAllText($subTemp, [Text.Encoding]::UTF8)
-        $settings = Read-UserSettings
+        if ($fetch.HwidActive) { Write-Info '服务端已识别 HWID（x-hwid-active: true）。' }
         $settings['subscription_url'] = $NewUrl
         $result = Invoke-TransactionalUpdate -NewSettings $settings -SubContent $subContent -RestartIfRunning $true
         if ($result) {
@@ -1422,6 +1627,99 @@ function Show-Status {
     } catch { }
 }
 
+# ── 订阅请求设置（HWID / User-Agent）──────────────────────────────────────────
+function Show-SubscriptionSettings {
+    $settings = Read-UserSettings
+    while ($true) {
+        $enabledTxt = if ([string]$settings['hwid_enabled'] -eq 'true') { '开启' } else { '关闭' }
+        $ovShow = [string]$settings['hwid_override']
+        if ([string]::IsNullOrWhiteSpace($ovShow)) { $ovShow = '未设置（自动）' }
+        $sourceTxt = if (-not [string]::IsNullOrWhiteSpace([string]$settings['hwid_override'])) { '手动覆盖' } else { '自动生成（FlClashX 兼容）' }
+        $uaShow = [string]$settings['subscription_user_agent']
+        if ([string]::IsNullOrWhiteSpace($uaShow)) { $uaShow = 'FlClashX/0.5.12' }
+        $effective = Get-EffectiveHwid $settings
+        Clear-Host
+        Write-Host ''
+        Write-Host '================================================' -ForegroundColor Cyan
+        Write-Host '    订阅请求设置（HWID / User-Agent）' -ForegroundColor Cyan
+        Write-Host '================================================' -ForegroundColor Cyan
+        Write-Host ('  1. 发送 HWID 设备标识：' + $enabledTxt)
+        Write-Host ('  2. 手动 HWID 覆盖 [当前: ' + $ovShow + ']')
+        Write-Host ('  3. User-Agent [当前: ' + $uaShow + ']')
+        Write-Host '  4. 测试拉取订阅'
+        Write-Host '  0. 返回主菜单'
+        Write-Host '------------------------------------------------' -ForegroundColor DarkGray
+        Write-Host ('  当前设备 HWID : ' + $effective + '（' + $sourceTxt + '）') -ForegroundColor Cyan
+        Write-Host ('  设备信息      : Windows / ' + (Get-DeviceOsVersion) + ' / ' + (Get-DeviceModelName))
+        Write-Host '================================================' -ForegroundColor Cyan
+        $choice = (Read-Host '  请选择 [0-4]').Trim()
+        switch ($choice) {
+            '1' {
+                if ([string]$settings['hwid_enabled'] -eq 'true') {
+                    $settings['hwid_enabled'] = 'false'
+                    Write-OK '已关闭 HWID 请求头。'
+                } else {
+                    $settings['hwid_enabled'] = 'true'
+                    Write-OK ('已开启 HWID 请求头（User-Agent：' + $uaShow + '）。')
+                }
+                if (Normalize-SubscriptionRequestSettings $settings) {
+                    Write-UserSettings $settings
+                    Write-OK '订阅请求设置已保存。'
+                }
+            }
+            '2' {
+                $inp = (Read-Host '  输入手动 HWID（10-64 位字母/数字/=/-, 回车保留, - 恢复自动）').Trim()
+                if ($inp -eq '-') { $settings['hwid_override'] = '' }
+                elseif ($inp -ne '') { $settings['hwid_override'] = $inp }
+                if (Normalize-SubscriptionRequestSettings $settings) {
+                    Write-UserSettings $settings
+                    Write-OK '手动 HWID 设置已保存。'
+                } else {
+                    Write-Warn 'HWID 格式无效，未保存。'
+                    $settings = Read-UserSettings
+                }
+            }
+            '3' {
+                Write-Host ('  当前 User-Agent：' + $uaShow)
+                $inp = (Read-Host '  回车保留；输入 1 使用内置预设 FlClashX/0.5.12；输入 - 恢复预设；或输入自定义 UA').Trim()
+                if ($inp -eq '1' -or $inp -eq '-') { $settings['subscription_user_agent'] = 'FlClashX/0.5.12' }
+                elseif ($inp -ne '') { $settings['subscription_user_agent'] = $inp }
+                if (Normalize-SubscriptionRequestSettings $settings) {
+                    Write-UserSettings $settings
+                    Write-OK ('User-Agent 已保存：' + [string]$settings['subscription_user_agent'])
+                } else {
+                    Write-Warn 'User-Agent 无效，未保存。'
+                    $settings = Read-UserSettings
+                }
+            }
+            '4' {
+                $testUrl = [string]$settings['subscription_url']
+                if ([string]::IsNullOrWhiteSpace($testUrl)) {
+                    $testUrl = (Read-Host '  请输入测试订阅链接').Trim()
+                }
+                if ($testUrl -notmatch '^https?://') {
+                    Write-Fail '订阅链接必须是以 http:// 或 https:// 开头的地址。'
+                } else {
+                    Write-Info '正在测试拉取订阅...'
+                    $fetch = Get-SubscriptionResponse -Url $testUrl -Settings $settings
+                    if ($fetch.Success) {
+                        Write-OK ('订阅拉取成功（HTTP ' + $fetch.Code + '，' + $fetch.Content.Length + ' 字符）。')
+                        if ($fetch.HwidActive) { Write-Info '服务端已识别 HWID（x-hwid-active: true）。' }
+                        if ([string]$settings['hwid_enabled'] -eq 'true') {
+                            Write-Info ('本次发送 HWID：' + (Get-EffectiveHwid $settings))
+                        }
+                    } else {
+                        Write-Fail $fetch.Error
+                    }
+                }
+                Pause-Return
+            }
+            '0' { return }
+            default { Write-Host '  无效选项，请输入 0-4。' -ForegroundColor Yellow }
+        }
+    }
+}
+
 # ── 菜单与入口 ────────────────────────────────────────────────────────────────
 function Show-Menu {
     Clear-Host
@@ -1435,6 +1733,7 @@ function Show-Menu {
     Write-Host '  ║  4. 更新订阅                             ║' -ForegroundColor White
     Write-Host '  ║  5. 修改配置变量                         ║' -ForegroundColor White
     Write-Host '  ║  6. 订阅自动更新设置                     ║' -ForegroundColor White
+    Write-Host '  ║  7. 订阅请求设置（HWID / UA）            ║' -ForegroundColor White
     Write-Host '  ║  0. 退出                                 ║' -ForegroundColor White
     Write-Host '  ╚══════════════════════════════════════════╝' -ForegroundColor Cyan
     Write-Host ''
@@ -1489,9 +1788,13 @@ while ($true) {
             Set-AutoUpdateSchedule
             Pause-Return
         }
+        '7' {
+            Show-SubscriptionSettings
+            Pause-Return
+        }
         '0' { exit 0 }
         default {
-            Write-Host '  无效选项，请输入 0-6。' -ForegroundColor Yellow
+            Write-Host '  无效选项，请输入 0-7。' -ForegroundColor Yellow
             Start-Sleep -Seconds 1
         }
     }

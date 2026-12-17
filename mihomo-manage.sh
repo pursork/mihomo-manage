@@ -80,6 +80,106 @@ trim() {
     printf '%s' "$s"
 }
 
+bool_is_true() {
+    case "${1,,}" in
+        true|1|yes|y|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+resp_header_value() {
+    local name="${1,,}"
+    printf '%s\n' "${SUB_RESP_HEADERS:-}" | tr -d '\r' | awk -v key="$name" '
+        BEGIN { IGNORECASE=1 }
+        tolower($0) ~ ("^" key ":") {
+            sub(/^[^:]*:[[:space:]]*/, "", $0)
+            print $0
+            exit
+        }' | sed 's/[[:space:]]*$//'
+}
+
+# ── 设备身份与 HWID ──────────────────────────────────────────────────────────
+# 与 FlClashX / Remnawave / 3x-ui 标准兼容：x-hwid / x-device-os / x-ver-os / x-device-model
+compact_hwid_hash() {
+    local source="$1"
+    printf '%s' "$source" | sha256sum | awk '{print substr($1, 1, 16)}' | tr '[:lower:]' '[:upper:]'
+}
+
+platform_hwid_auto() {
+    local source=""
+    if [[ -r /etc/machine-id ]]; then
+        source="$(tr -d '[:space:]' < /etc/machine-id 2>/dev/null || true)"
+    fi
+    if [[ -z "$source" && -r /var/lib/dbus/machine-id ]]; then
+        source="$(tr -d '[:space:]' < /var/lib/dbus/machine-id 2>/dev/null || true)"
+    fi
+    if [[ -z "$source" && -r /sys/class/dmi/id/product_uuid ]]; then
+        source="$(tr -d '[:space:]' < /sys/class/dmi/id/product_uuid 2>/dev/null || true)"
+    fi
+    if [[ -z "$source" ]]; then
+        source="$(hostname 2>/dev/null || echo unknown-linux-host)"
+    fi
+    compact_hwid_hash "$source"
+}
+
+get_effective_hwid() {
+    local manual=""
+    manual="$(trim "${hwid_override:-}")"
+    if [[ -n "$manual" ]]; then
+        printf '%s' "$manual"
+    else
+        platform_hwid_auto
+    fi
+}
+
+os_release_value() {
+    local key="$1" file="/etc/os-release" line=""
+    [[ -r "$file" ]] || return 1
+    line="$(grep -E "^${key}=" "$file" 2>/dev/null | head -n 1 || true)"
+    [[ -n "$line" ]] || return 1
+    line="${line#*=}"
+    line="${line%\"}"; line="${line#\"}"
+    line="${line%\'}"; line="${line#\'}"
+    printf '%s' "$line"
+}
+
+device_os_name() { printf 'Linux'; }
+device_os_version() {
+    local v=""
+    v="$(os_release_value VERSION_ID || true)"
+    [[ -z "$v" ]] && v="$(uname -r 2>/dev/null || echo unknown)"
+    printf '%s' "$v"
+}
+device_model_name() {
+    local n=""
+    n="$(os_release_value NAME || true)"
+    [[ -z "$n" ]] && n="$(uname -s 2>/dev/null || echo Linux)"
+    printf '%s' "$n"
+}
+
+validate_subscription_request_settings() {
+    local norm
+    if ! norm="$(normalize_bool "${hwid_enabled:-false}")"; then
+        fail "hwid_enabled 只能是 true 或 false。"
+        return 1
+    fi
+    hwid_enabled="$norm"
+    hwid_override="$(trim "${hwid_override:-}")"
+    if [[ -n "$hwid_override" && ! "$hwid_override" =~ ^[a-zA-Z0-9=-]{10,64}$ ]]; then
+        fail "手动 HWID 必须为 10-64 位，仅允许字母、数字、= 和 -。"
+        return 1
+    fi
+    subscription_user_agent="$(trim "${subscription_user_agent:-}")"
+    if [[ -z "$subscription_user_agent" ]]; then
+        subscription_user_agent="FlClashX/0.5.12"
+    fi
+    if [[ "$subscription_user_agent" == *$'\r'* || "$subscription_user_agent" == *$'\n'* || ${#subscription_user_agent} -gt 255 ]]; then
+        fail "User-Agent 不能包含换行且长度不能超过 255。"
+        return 1
+    fi
+    return 0
+}
+
 # ── 下载（GitHub 直连失败自动切换 gh-proxy）──────────────────────────────────
 fetch_url() {
     local url="$1" out="$2" desc="${3:-资源}"
@@ -109,7 +209,83 @@ fetch_url() {
 
 fetch_subscription() {
     local url="$1" out="$2"
-    curl -fsSL --connect-timeout 30 --max-time 60 -o "$out" "$url"
+    if [[ ! "$url" =~ ^https?:// ]]; then
+        SUB_FETCH_ERROR="订阅链接格式无效。"
+        return 1
+    fi
+    SUB_HTTP_CODE="000"
+    SUB_FETCH_ERROR=""
+    SUB_RESP_HEADERS=""
+
+    local ua="${subscription_user_agent:-FlClashX/0.5.12}"
+    ua="$(trim "$ua")"
+    [[ -z "$ua" ]] && ua="FlClashX/0.5.12"
+    local -a curl_headers=(-A "$ua")
+
+    if bool_is_true "${hwid_enabled:-false}"; then
+        local hwid
+        hwid="$(get_effective_hwid)"
+        if [[ ! "$hwid" =~ ^[a-zA-Z0-9=-]{10,64}$ ]]; then
+            SUB_FETCH_ERROR="当前 HWID 无效（需 10-64 位字母、数字、= 或 -），请检查手动 HWID 设置。"
+            return 1
+        fi
+        local dev_os dev_ver dev_model
+        dev_os="$(device_os_name)"
+        dev_ver="$(device_os_version)"
+        dev_model="$(device_model_name)"
+        curl_headers+=(-H "x-hwid: $hwid" -H "x-device-os: $dev_os" -H "x-ver-os: $dev_ver" -H "x-device-model: $dev_model")
+    fi
+
+    local header_file
+    header_file="$(mktemp /tmp/mihomo-sub-hdr-XXXXXX)" || { SUB_FETCH_ERROR="创建临时文件失败。"; return 1; }
+    local code rc=0
+    code="$(curl -sSL --connect-timeout 30 --max-time 60 -D "$header_file" -o "$out" -w '%{http_code}' "${curl_headers[@]}" "$url" 2>/dev/null)" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        SUB_FETCH_ERROR="网络请求失败，请检查订阅链接和网络连接（curl 退出码 $rc）。"
+        rm -f "$header_file" "$out"
+        return 1
+    fi
+    SUB_HTTP_CODE="${code:-000}"
+    # 只保留最后一次重定向后的响应头（curl -D 会写入多个响应块）
+    SUB_RESP_HEADERS="$(awk 'BEGIN{IGNORECASE=1} /^HTTP\//{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$header_file" 2>/dev/null)"
+    rm -f "$header_file"
+
+    local hwid_not_supported hwid_max_reached hwid_limit hwid_active
+    hwid_active="$(resp_header_value x-hwid-active)"
+    hwid_not_supported="$(resp_header_value x-hwid-not-supported)"
+    hwid_max_reached="$(resp_header_value x-hwid-max-devices-reached)"
+    hwid_limit="$(resp_header_value x-hwid-limit)"
+    local current_hwid="[未启用]"
+    if bool_is_true "${hwid_enabled:-false}"; then
+        current_hwid="$(get_effective_hwid)"
+    fi
+
+    if bool_is_true "$hwid_max_reached" || bool_is_true "$hwid_limit"; then
+        SUB_FETCH_ERROR="设备数量已达服务端上限（当前 HWID: ${current_hwid}）。请在服务商面板删除旧设备或联系客服后重试。"
+        rm -f "$out"
+        return 1
+    fi
+    if bool_is_true "$hwid_not_supported"; then
+        SUB_FETCH_ERROR="服务端提示不支持当前 HWID 格式（当前 HWID: ${current_hwid}）。请检查手动 HWID 或使用 FlClashX 兼容模式。"
+        rm -f "$out"
+        return 1
+    fi
+
+    if [[ "$SUB_HTTP_CODE" -eq 404 || "$SUB_HTTP_CODE" -eq 403 ]]; then
+        if bool_is_true "${hwid_enabled:-false}"; then
+            SUB_FETCH_ERROR="订阅拉取失败（HTTP ${SUB_HTTP_CODE}）。服务端可能拒绝了当前设备的 HWID（${current_hwid}）或订阅链接已失效。"
+        else
+            SUB_FETCH_ERROR="订阅拉取失败（HTTP ${SUB_HTTP_CODE}）。该面板可能启用了 HWID 设备限制，请在 mihomo-manage 的“7. 订阅请求设置”中开启 HWID 后重试。"
+        fi
+        rm -f "$out"
+        return 1
+    fi
+    if [[ ! "$SUB_HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+        SUB_FETCH_ERROR="订阅拉取失败（HTTP ${SUB_HTTP_CODE}）。"
+        rm -f "$out"
+        return 1
+    fi
+    return 0
 }
 
 ensure_deps() {
@@ -157,6 +333,9 @@ set_default_settings() {
     dns_nameserver=""
     dns_fallback=""
     auto_update_sub="off"
+    hwid_enabled="false"
+    hwid_override=""
+    subscription_user_agent="FlClashX/0.5.12"
 }
 
 load_settings() {
@@ -176,6 +355,7 @@ defaults = {
     "tun_strict_route": "true",
     "dns_enable": "", "dns_listen": "", "dns_nameserver": "", "dns_fallback": "",
     "auto_update_sub": "off",
+    "hwid_enabled": "false", "hwid_override": "", "subscription_user_agent": "FlClashX/0.5.12",
 }
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -223,7 +403,10 @@ save_settings() {
         "dns_listen=$dns_listen" \
         "dns_nameserver=$dns_nameserver" \
         "dns_fallback=$dns_fallback" \
-        "auto_update_sub=$auto_update_sub" <<'PY'
+        "auto_update_sub=$auto_update_sub" \
+        "hwid_enabled=$hwid_enabled" \
+        "hwid_override=$hwid_override" \
+        "subscription_user_agent=$subscription_user_agent" <<'PY'
 import json, os, sys, tempfile
 
 path = sys.argv[1]
@@ -600,6 +783,7 @@ check_controller_port_available() {
 }
 
 validate_settings_values() {
+    validate_subscription_request_settings || return 1
     if [[ -z "$external_ui_name" ]]; then
         external_ui_name="Default"
     fi
@@ -814,7 +998,18 @@ do_install() {
     read -r -p "  Web UI 目录 external-ui（回车默认 ui）：" input_extui
     input_extui="$(trim "$input_extui")"
     external_ui="${input_extui:-ui}"
+    read -r -p "  是否发送 HWID 设备标识以兼容 Remnawave / 3x-ui 面板？[y/N]：" input_hwid
+    if [[ "${input_hwid,,}" == "y" ]]; then
+        hwid_enabled="true"
+    else
+        hwid_enabled="false"
+    fi
+    hwid_override=""
+    subscription_user_agent="FlClashX/0.5.12"
     validate_settings_values || return 1
+    if bool_is_true "$hwid_enabled"; then
+        info "已启用 HWID 请求头，当前设备 HWID：$(get_effective_hwid)（User-Agent：$subscription_user_agent）"
+    fi
 
     local custom_ext
     read -r -p "  是否自定义扩展配置（端口/TUN/DNS）？[y/N]：" custom_ext
@@ -868,7 +1063,7 @@ do_install() {
 
     step "拉取订阅配置"
     if ! fetch_subscription "$subscription_url" "$tmp/subscription.yaml"; then
-        fail "拉取订阅失败，请检查订阅链接和网络连接。"
+        fail "${SUB_FETCH_ERROR:-拉取订阅失败，请检查订阅链接和网络连接。}"
         return 1
     fi
     if [[ ! -s "$tmp/subscription.yaml" ]]; then
@@ -1034,7 +1229,7 @@ update_subscription_core() {
 
     step "拉取订阅配置"
     if ! fetch_subscription "$new_url" "$tmp/subscription.yaml"; then
-        fail "拉取失败，请检查订阅链接和网络连接。现有配置未改动。"
+        fail "${SUB_FETCH_ERROR:-拉取失败，请检查订阅链接和网络连接。}现有配置未改动。"
         return 1
     fi
     if [[ ! -s "$tmp/subscription.yaml" ]]; then
@@ -1348,6 +1543,109 @@ do_auto_update_sub() {
     return $rc
 }
 
+# ── 选项 7：订阅请求设置（HWID / User-Agent）───────────────────────────────────
+do_subscription_settings() {
+    load_settings
+    while true; do
+        local enabled_txt="关闭"
+        bool_is_true "$hwid_enabled" && enabled_txt="开启"
+        local source_txt="自动生成（FlClashX 兼容）"
+        [[ -n "${hwid_override:-}" ]] && source_txt="手动覆盖"
+        local effective_hwid
+        effective_hwid="$(get_effective_hwid)"
+        echo ""
+        echo "================================================"
+        echo "    订阅请求设置（HWID / User-Agent）"
+        echo "================================================"
+        echo "  1. 发送 HWID 设备标识：$enabled_txt"
+        echo "  2. 手动 HWID 覆盖 [当前: ${hwid_override:-未设置（自动）}]"
+        echo "  3. User-Agent [当前: ${subscription_user_agent:-FlClashX/0.5.12}]"
+        echo "  4. 测试拉取订阅"
+        echo "  0. 返回主菜单"
+        echo "------------------------------------------------"
+        echo "  当前设备 HWID : $effective_hwid（$source_txt）"
+        echo "  设备信息      : $(device_os_name) / $(device_os_version) / $(device_model_name)"
+        echo "================================================"
+        local choice input
+        read -r -p "  请选择 [0-4]：" choice || return 0
+        case "$(trim "$choice")" in
+            1)
+                if bool_is_true "$hwid_enabled"; then
+                    hwid_enabled="false"
+                    ok "已关闭 HWID 请求头。"
+                else
+                    hwid_enabled="true"
+                    ok "已开启 HWID 请求头（User-Agent：${subscription_user_agent:-FlClashX/0.5.12}）。"
+                fi
+                if validate_subscription_request_settings; then
+                    save_settings && ok "订阅请求设置已保存。" || warn "保存设置失败。"
+                fi
+                ;;
+            2)
+                read -r -p "  输入手动 HWID（10-64 位字母/数字/=/-, 回车保留, - 恢复自动）：" input
+                input="$(trim "$input")"
+                if [[ "$input" == "-" ]]; then
+                    hwid_override=""
+                elif [[ -n "$input" ]]; then
+                    hwid_override="$input"
+                fi
+                if validate_subscription_request_settings; then
+                    save_settings && ok "手动 HWID 设置已保存。" || warn "保存设置失败。"
+                else
+                    warn "HWID 格式无效，未保存。"
+                    load_settings
+                fi
+                ;;
+            3)
+                echo "  当前 User-Agent：${subscription_user_agent:-FlClashX/0.5.12}"
+                read -r -p "  回车保留；输入 1 使用内置预设 FlClashX/0.5.12；输入 - 恢复预设；或输入自定义 UA：" input
+                input="$(trim "$input")"
+                if [[ "$input" == "1" || "$input" == "-" ]]; then
+                    subscription_user_agent="FlClashX/0.5.12"
+                elif [[ -n "$input" ]]; then
+                    subscription_user_agent="$input"
+                fi
+                if validate_subscription_request_settings; then
+                    save_settings && ok "User-Agent 已保存：$subscription_user_agent" || warn "保存设置失败。"
+                else
+                    warn "User-Agent 无效，未保存。"
+                    load_settings
+                fi
+                ;;
+            4)
+                local test_url="${subscription_url:-}" test_file size active
+                if [[ -z "$test_url" ]]; then
+                    read -r -p "  请输入测试订阅链接：" test_url
+                    test_url="$(trim "$test_url")"
+                fi
+                if [[ ! "$test_url" =~ ^https?:// ]]; then
+                    fail "订阅链接必须是以 http:// 或 https:// 开头的地址。"
+                else
+                    test_file="$(mktemp /tmp/mihomo-sub-test-XXXXXX)"
+                    info "正在测试拉取订阅..."
+                    if fetch_subscription "$test_url" "$test_file"; then
+                        size="$(stat -c%s "$test_file" 2>/dev/null || echo 0)"
+                        ok "订阅拉取成功（HTTP ${SUB_HTTP_CODE}，${size} 字节）。"
+                        active="$(resp_header_value x-hwid-active)"
+                        if bool_is_true "$active"; then
+                            info "服务端已识别 HWID（x-hwid-active: true）。"
+                        fi
+                        if bool_is_true "$hwid_enabled"; then
+                            info "本次发送 HWID：$(get_effective_hwid)"
+                        fi
+                    else
+                        fail "${SUB_FETCH_ERROR:-拉取失败。}"
+                    fi
+                    rm -f "$test_file"
+                fi
+                pause_return
+                ;;
+            0) return 0 ;;
+            *) warn "无效选项，请输入 0-4。" ;;
+        esac
+    done
+}
+
 # ── 菜单 ──────────────────────────────────────────────────────────────────────
 show_menu() {
     echo ""
@@ -1360,6 +1658,7 @@ show_menu() {
     echo "  4. 更新订阅"
     echo "  5. 修改配置变量"
     echo "  6. 订阅自动更新设置"
+    echo "  7. 订阅请求设置（HWID / User-Agent）"
     echo "  0. 退出"
     echo "================================================"
 }
@@ -1391,7 +1690,7 @@ esac
 
 while true; do
     show_menu
-    read -r -p "  请选择 [0-6]：" choice || exit 0
+    read -r -p "  请选择 [0-7]：" choice || exit 0
     case "$(trim "$choice")" in
         1) do_install; pause_return ;;
         2) do_status; pause_return ;;
@@ -1399,7 +1698,8 @@ while true; do
         4) do_update_sub; pause_return ;;
         5) do_update_vars; pause_return ;;
         6) do_schedule_config; pause_return ;;
+        7) do_subscription_settings; pause_return ;;
         0) echo "  再见！"; exit 0 ;;
-        *) warn "无效选项，请输入 0-6。" ;;
+        *) warn "无效选项，请输入 0-7。" ;;
     esac
 done
